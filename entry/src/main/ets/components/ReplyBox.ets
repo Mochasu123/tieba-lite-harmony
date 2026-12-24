@@ -1171,6 +1171,8 @@ export struct ReplyBox {
     .borderRadius({ topLeft: 18, topRight: 18 })
     .border({ width: { top: BORDER_HAIRLINE }, color: $r('app.color.divider') })
     .clip(true)
-    .hitTestBehavior(HitTestMode.Block)
+    // 注意：不能用 HitTestMode.Block（会屏蔽 TextArea/发送/关闭等全部子组件触控），
+    // 用默认 HitTestMode + 空 onClick 拦截穿透到背景遮罩的点击即可
+    .onClick(() => {})
   }
 }
