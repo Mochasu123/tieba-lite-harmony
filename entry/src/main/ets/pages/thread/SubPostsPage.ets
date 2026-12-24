@@ -1,9 +1,9 @@
 import { HdsNavDestination, ScrollEffectType } from '@kit.UIDesignKit';
 import { inputMethod } from '@kit.IMEKit';
 import { TiebaAPI } from '../../api/TiebaAPI';
-import { SubPostInfo, PostInfo } from '../../model/ForumModels';
+import { SubPostInfo, PostInfo, UserInfo } from '../../model/ForumModels';
 import { ImageLoadTypeState, IsWifiState, MaterialLevelState, SafeBottomState, connectImageLoadType, connectIsWifi, connectMaterialLevel, connectSafeBottom } from '../../model/AppStorageV2Models';
-import { MATERIAL_TYPE_IMMERSIVE, resolveMaterialLevel, resolveReplySheetMaterial } from '../../theme/MaterialUtil';
+import { MATERIAL_TYPE_IMMERSIVE, resolveMaterialLevel } from '../../theme/MaterialUtil';
 import { LoadingView } from '../../components/LoadingView';
 import { ErrorView } from '../../components/ErrorView';
 import { ReplyBox, ReplyTarget } from '../../components/ReplyBox';
@@ -22,7 +22,9 @@ import {
   resolveAuthorDisplayName,
   normalizeFloorNumber,
   isHotComment,
-  extractCopyableCommentText
+  extractCopyableCommentText,
+  MentionCandidate,
+  buildMentionCandidates
 } from '../../utils/CommentRenderUtil';
 import { handleSafeLinkClick, copyTextToClipboard } from '../../utils/SafeLinkUtil';
 import { Logger } from '../../utils/Logger';
@@ -307,6 +309,8 @@ export struct SubPostsPage {
   @Local tid: number = 0;
   @Local pid: number = 0;
   @Local floor: number = 0;
+  @Local fid: number = 0;
+  @Local forumName: string = '';
   /** 主题帖楼主 uid（用于标记楼中楼内的楼主发言） */
   @Local threadAuthorUid: number = 0;
   /** 原楼层数据（可选，供顶部原楼层上下文卡片展示） */
@@ -334,11 +338,10 @@ export struct SubPostsPage {
   // 改为 private 字段：点赞状态变化无需触发整页 build，仅作为防抖锁，
   // 避免 @Local 变化引起 SubPostsPage build 重新执行（包含 LazyForEach 重建风险）
   private isProcessingSubPostAgree: boolean = false;
-  // 内嵌回复框（bindSheet 半模态）：showReplySheet 控制显隐，replyTarget 持有回复目标参数
+  // 内嵌底部回复浮层：showReplySheet 控制显隐，replyTarget 持有回复目标参数
   @Local showReplySheet: boolean = false;
   @Local replyTarget: ReplyTarget = new ReplyTarget();
-  // #84 bindSheet onAppear 中 setTimeout 句柄，aboutToDisappear 时清理避免页面销毁后回调 requestFocus 报错
-  private replyFocusTimer: number = -1;
+  @Local replyMentionCandidates: MentionCandidate[] = [];
   // 回帖成功后滚动定位 setTimeout 句柄，aboutToDisappear 时清理避免页面销毁后回调报错
   private scrollTimer: number = -1;
   // 组件是否已销毁标志位：aboutToDisappear 置 true，所有 async 任务完成后检查，
@@ -361,6 +364,7 @@ export struct SubPostsPage {
         const pidVal: number = Number(params.pid);
         const floorVal: number = Number(params.floor);
         const authorUidVal: number = Number(params.threadAuthorUid);
+        const fidVal: number = Number(params.fid);
         if (!Number.isNaN(tidVal) && tidVal > 0) {
           this.tid = tidVal;
         }
@@ -372,6 +376,12 @@ export struct SubPostsPage {
         }
         if (!Number.isNaN(authorUidVal) && authorUidVal > 0) {
           this.threadAuthorUid = authorUidVal;
+        }
+        if (!Number.isNaN(fidVal) && fidVal > 0) {
+          this.fid = fidVal;
+        }
+        if (typeof params.forumName === 'string' && params.forumName.length > 0) {
+          this.forumName = params.forumName;
         }
         if (params.parentPost !== undefined && params.parentPost !== null && params.parentPost.pid > 0) {
           this.parentPost = params.parentPost;
@@ -407,18 +417,11 @@ export struct SubPostsPage {
 
   // #84 aboutToDisappear：清理 setTimeout 句柄 + 关闭 sheet，避免页面销毁后回调引用已销毁组件
   aboutToDisappear(): void {
-    // 标记组件已销毁，所有进行中的 async 任务完成后检查此标志，
-    // 避免修改已销毁组件的 @Local 或操作已销毁的 dataSource
     this.isDestroyed = true;
-    if (this.replyFocusTimer >= 0) {
-      clearTimeout(this.replyFocusTimer);
-      this.replyFocusTimer = -1;
-    }
     if (this.scrollTimer >= 0) {
       clearTimeout(this.scrollTimer);
       this.scrollTimer = -1;
     }
-    // 关闭回复 sheet，避免 sheet 内 ReplyBox 闭包引用已销毁组件
     this.showReplySheet = false;
   }
 
@@ -572,17 +575,40 @@ export struct SubPostsPage {
       new UserProfileNavParams(portrait, userName, uid));
   }
 
+  /** 收集当前楼中楼的快捷 @ 候选人 */
+  private collectMentionCandidates(): MentionCandidate[] {
+    const authors: UserInfo[] = [];
+    const subPosts: SubPostInfo[] = this.subPostsDataSource.getAllData();
+    for (let i: number = 0; i < subPosts.length; i++) {
+      authors.push(subPosts[i].author);
+    }
+    const parentAuthor: UserInfo | undefined = this.parentPost !== null ? this.parentPost.author : undefined;
+    return buildMentionCandidates(parentAuthor, authors);
+  }
+
+  /** 关闭回复浮层并收起键盘/焦点 */
+  private closeReplyBox(): void {
+    try {
+      inputMethod.getController().stopInputSession();
+    } catch (err) {
+      Logger.warn(TAG, `[SubPostsPage] stopInputSession failed: ${(err as Error).message}`);
+    }
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (err) {
+      Logger.warn(TAG, `[SubPostsPage] clearFocus failed: ${(err as Error).message}`);
+    }
+    this.showReplySheet = false;
+  }
+
   /**
-   * 打开内嵌回复框（bindSheet 半模态）
-   * 替代原 navigateToReply 跳转 ReplyPage 方案
-   * 楼中楼的楼中楼：subPostId 传 spid，被回复者为该楼中楼作者
-   * 普通楼中楼回复（不带 spid）：subPostId 不传，回复的是该楼层
+   * 打开内嵌底部回复浮层（透传 fid/forumName 保证楼中楼发图上传正常可用）
    */
   openReplyBox(replyTargetSubPost?: SubPostInfo): void {
     const newTarget: ReplyTarget = new ReplyTarget();
     newTarget.tid = this.tid;
-    newTarget.fid = 0;  // 楼中楼回复时 fid 非必传（v_fid/v_fname 留空）
-    newTarget.forumName = '';
+    newTarget.fid = this.fid;
+    newTarget.forumName = this.forumName;
     newTarget.postId = this.pid;  // 被回复楼层 pid
     if (replyTargetSubPost !== undefined) {
       newTarget.subPostId = replyTargetSubPost.spid;
@@ -590,9 +616,6 @@ export struct SubPostsPage {
       newTarget.replyUserName = replyTargetSubPost.author.name;
       newTarget.replyUserPortrait = replyTargetSubPost.author.portrait;
       newTarget.floor = replyTargetSubPost.floor;
-      // #243/#244 楼中楼回复时把 SubPostInfo 转换为 PostInfo 传入 originalPost
-      // 转换映射：spid→pid、author/fragments/floor/createTime/content 直接复用
-      // ReplyBox 内通过 originalPost.pid > 0 判断显示预览卡片
       const originalPost: PostInfo = new PostInfo();
       originalPost.pid = replyTargetSubPost.spid;
       originalPost.author = replyTargetSubPost.author;
@@ -608,7 +631,7 @@ export struct SubPostsPage {
       newTarget.floor = this.parentPost.floor;
       newTarget.originalPost = this.parentPost;
     }
-    // 重新赋值整个 ReplyTarget 实例触发 @Local 刷新
+    this.replyMentionCandidates = this.collectMentionCandidates();
     this.replyTarget = newTarget;
     this.showReplySheet = true;
   }
@@ -768,7 +791,7 @@ export struct SubPostsPage {
     }
   }
 
-  /** 回复框 builder：通过 bindSheet 半模态弹出，ReplyBox 内部管理状态 */
+  /** 回复框 builder：停靠在底部全屏浮层中，零键盘遮挡 */
   @Builder
   ReplySheetBuilder() {
     ReplyBox({
@@ -782,14 +805,14 @@ export struct SubPostsPage {
       replyUserPortrait: this.replyTarget.replyUserPortrait,
       floor: this.replyTarget.floor,
       originalPost: this.replyTarget.originalPost,
+      initialMode: this.replyTarget.initialMode,
+      mentionCandidates: this.replyMentionCandidates,
       onSentSuccess: () => {
-        this.showReplySheet = false;
-        // 回帖成功后加载最后一页并滚动到底部，让刚发的评论可见
-        // （原先刷新第 1 页且不滚动，多页楼中楼刷新后看不到自己的评论）
+        this.closeReplyBox();
         this.locateAfterReply();
       },
       onClose: () => {
-        this.showReplySheet = false;
+        this.closeReplyBox();
       }
     })
   }
@@ -797,6 +820,7 @@ export struct SubPostsPage {
   build() {
     // #163 [A4-S3] HdsNavDestination 包装：titleBar 沉浸光感材质 + GRADIENT_BLUR 滚动模糊
     HdsNavDestination() {
+      Stack({ alignContent: Alignment.Bottom }) {
       Column() {
         // 内容区
         if (this.isLoading && this.subPostsDataSource.totalCount() === 0) {
@@ -944,44 +968,38 @@ export struct SubPostsPage {
       .height('100%')
       .padding({ top: this.statusBarHeight + TITLE_BAR_HEIGHT })
       .backgroundColor($r('app.color.page_background'))
-      // 内嵌回复框（bindSheet 半模态）
-      .bindSheet($$this.showReplySheet, this.ReplySheetBuilder(), {
-        // 默认紧凑自适应高度（ReplyBox 默认 120vp 舒适输入高度，支持拖拽顶柄或点击展开按钮手动调高）
-        height: SheetSize.FIT_CONTENT,
-        dragBar: false,
-        backgroundColor: $r('app.color.card_background'),
-        // #296 应用级沉浸光感开启后显式关闭本 sheet 材质（与 ThreadPage 一致）：
-        // 输入面需稳定对比度，接近全屏的实时模糊 GPU/功耗开销大；API<26 设备行为不变
-        systemMaterial: resolveReplySheetMaterial(),
-        showClose: false,
-        // 沉浸式全屏窗口下内置键盘避让实测不稳定，置 NONE 关闭，由 ReplyBox 监听 keyboardHeightChange 手动避让
-        keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
-        onAppear: () => {
-          // #88 键盘避让：sheet 出现后主动让 TextArea 获焦，触发输入法弹出
-          // setTimeout(0) 让出当前任务队列，等 sheet 布局完成后再 requestFocus，
-          // 避免在 sheet 未完成挂载时 requestFocus 找不到 key 导致焦点失效
-          // try-catch 包裹：防御 sheet 销毁竞态下 requestFocus 抛错导致崩溃
-          this.replyFocusTimer = setTimeout(() => {
-            this.replyFocusTimer = -1;
-            try {
-              this.getUIContext().getFocusController().requestFocus('replyTextArea');
-            } catch (err) {
-              Logger.warn(TAG, `[SubPostsPage] requestFocus failed: ${(err as Error).message}`);
-            }
-          }, 0);
-        },
-        onWillDismiss: ((dismissAction: DismissSheetAction) => {
-          // 关闭前主动收起键盘 + 清理焦点
-          try {
-            inputMethod.getController().stopInputSession();
-          } catch (err) {
-            Logger.warn(TAG, `[SubPostsPage] stopInputSession failed: ${(err as Error).message}`);
-          }
-          this.getUIContext().getFocusController().clearFocus();
-          dismissAction.dismiss();
-        })
-      })
+
+      // 底部全屏回复浮层：零 bindSheet 键盘遮挡/手势冲突
+      if (this.showReplySheet) {
+        Stack({ alignContent: Alignment.Bottom }) {
+          Column()
+            .width('100%')
+            .height('100%')
+            .backgroundColor('rgba(0, 0, 0, 0.42)')
+            .hitTestBehavior(HitTestMode.Block)
+            .onClick(() => {
+              this.closeReplyBox();
+            })
+
+          this.ReplySheetBuilder()
+        }
+        .width('100%')
+        .height('100%')
+        .expandSafeArea([SafeAreaType.KEYBOARD])
+        .zIndex(999)
+        .transition(TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut }))
+      }
+      }
+      .width('100%')
+      .height('100%')
     }
+    .onBackPressed(() => {
+      if (this.showReplySheet) {
+        this.closeReplyBox();
+        return true;
+      }
+      return false;
+    })
     .titleBar({
       content: {
         title: {

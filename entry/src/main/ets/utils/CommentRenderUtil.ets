@@ -163,3 +163,109 @@ export function extractCopyableCommentText(fragments: ContentFragment[], fallbac
   }
   return sanitizeCommentText(fallbackContent).trim();
 }
+
+/**
+ * 格式化贴吧显示名（用于帖子页顶栏：若未以“吧”结尾则自动补“吧”）
+ */
+export function formatForumDisplayName(forumName: string): string {
+  const trimmed: string = sanitizeCommentText(forumName).trim();
+  if (trimmed.length === 0) {
+    return '';
+  }
+  return trimmed.endsWith('吧') ? trimmed : `${trimmed}吧`;
+}
+
+/** 光标位置插入文本的结果 */
+export class TextInsertResult {
+  content: string = '';
+  caret: number = 0;
+
+  constructor(content: string = '', caret: number = 0) {
+    this.content = content;
+    this.caret = caret;
+  }
+}
+
+/**
+ * 在当前选区/光标位置插入文本片段（表情、@提及等），并严格遵守最大长度上限
+ */
+export function insertTextAtCursor(
+  content: string,
+  snippet: string,
+  selectionStart: number,
+  selectionEnd: number,
+  maxLength: number
+): TextInsertResult {
+  const len: number = content.length;
+  const rawStart: number = Number.isFinite(selectionStart) ? Math.floor(selectionStart) : len;
+  const rawEnd: number = Number.isFinite(selectionEnd) ? Math.floor(selectionEnd) : rawStart;
+  let start: number = Math.max(0, Math.min(len, rawStart));
+  let end: number = Math.max(0, Math.min(len, rawEnd));
+  if (start > end) {
+    const tmp: number = start;
+    start = end;
+    end = tmp;
+  }
+  const before: string = content.slice(0, start);
+  const after: string = content.slice(end);
+  const safeMax: number = maxLength > 0 ? maxLength : Number.MAX_SAFE_INTEGER;
+  const remaining: number = safeMax - before.length - after.length;
+  if (remaining <= 0 || snippet.length === 0) {
+    return new TextInsertResult(content, end);
+  }
+  const clippedSnippet: string = snippet.length > remaining ? snippet.slice(0, remaining) : snippet;
+  const nextContent: string = `${before}${clippedSnippet}${after}`;
+  return new TextInsertResult(nextContent, before.length + clippedSnippet.length);
+}
+
+/** 快捷 @ 提及候选项 */
+export class MentionCandidate {
+  uid: number = 0;
+  displayName: string = '';
+  isOp: boolean = false;
+
+  constructor(uid: number = 0, displayName: string = '', isOp: boolean = false) {
+    this.uid = uid;
+    this.displayName = displayName;
+    this.isOp = isOp;
+  }
+}
+
+/**
+ * 构建快捷 @ 候选人列表：楼主优先置顶，按显示名去重，过滤空名/匿名，限制上限避免横向栏过长
+ */
+export function buildMentionCandidates(
+  threadAuthor: UserInfo | undefined,
+  authors: UserInfo[],
+  maxCount: number = 12
+): MentionCandidate[] {
+  if (maxCount <= 0) {
+    return [];
+  }
+  const result: MentionCandidate[] = [];
+  const seenNames: Set<string> = new Set<string>();
+  const opUid: number = threadAuthor !== undefined ? threadAuthor.uid : 0;
+
+  if (threadAuthor !== undefined) {
+    const opName: string = resolveAuthorDisplayName(threadAuthor, '');
+    if (opName.length > 0 && opName !== DEFAULT_ANONYMOUS_NAME) {
+      seenNames.add(opName);
+      result.push(new MentionCandidate(threadAuthor.uid, opName, true));
+    }
+  }
+
+  for (let i: number = 0; i < authors.length && result.length < maxCount; i++) {
+    const user: UserInfo = authors[i];
+    const displayName: string = resolveAuthorDisplayName(user, '');
+    if (displayName.length === 0 || displayName === DEFAULT_ANONYMOUS_NAME) {
+      continue;
+    }
+    if (seenNames.has(displayName)) {
+      continue;
+    }
+    seenNames.add(displayName);
+    const isOp: boolean = opUid > 0 && user.uid === opUid;
+    result.push(new MentionCandidate(user.uid, displayName, isOp));
+  }
+  return result;
+}

@@ -42,19 +42,25 @@ export class SubPostsNavParams {
   floor: number;
   threadAuthorUid: number;
   parentPost?: PostInfo;
+  fid: number;
+  forumName: string;
 
   constructor(
     tid: number,
     pid: number,
     floor: number,
     threadAuthorUid: number = 0,
-    parentPost?: PostInfo
+    parentPost?: PostInfo,
+    fid: number = 0,
+    forumName: string = ''
   ) {
     this.tid = tid;
     this.pid = pid;
     this.floor = floor;
     this.threadAuthorUid = threadAuthorUid;
     this.parentPost = parentPost;
+    this.fid = fid;
+    this.forumName = forumName;
   }
 }
 

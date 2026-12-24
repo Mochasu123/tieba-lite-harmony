@@ -1851,6 +1851,26 @@
     {
       "name": "reply_collapse_editor",
       "value": "收起编辑区"
+    },
+    {
+      "name": "thread_topbar_op_format",
+      "value": "楼主 · %s"
+    },
+    {
+      "name": "reply_mention_bar_title",
+      "value": "快捷 @"
+    },
+    {
+      "name": "reply_mention_op_tag",
+      "value": "楼主"
+    },
+    {
+      "name": "reply_resize_expand_short",
+      "value": "展开"
+    },
+    {
+      "name": "reply_resize_collapse_short",
+      "value": "收起"
     }
   ]
 }

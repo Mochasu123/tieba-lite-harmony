@@ -12,10 +12,17 @@ import { TiebaAPI } from '../../api/TiebaAPI';
 import { PostInfo, SubPostInfo, MediaInfo, ContentFragment, ContentFragmentType, SelfFollowForum, PageData, UserInfo } from '../../model/ForumModels';
 import { PbPageResult } from '../../proto/PbPageProto';
 import { ImageLoadTypeState, IsWifiState, ThreadFloatingBarState, connectImageLoadType, connectIsWifi, connectThreadFloatingBar, MaterialLevelState, connectMaterialLevel, ThreadCommentPreviewState, connectThreadCommentPreview } from '../../model/AppStorageV2Models';
-import { MATERIAL_TYPE_IMMERSIVE, resolveMaterialLevel, resolveReplySheetMaterial } from '../../theme/MaterialUtil';
+import { MATERIAL_TYPE_IMMERSIVE, resolveMaterialLevel } from '../../theme/MaterialUtil';
 import { LoadingView } from '../../components/LoadingView';
 import { ErrorView } from '../../components/ErrorView';
-import { ReplyBox, ReplyTarget } from '../../components/ReplyBox';
+import {
+  ReplyBox,
+  ReplyTarget,
+  REPLY_MODE_KEYBOARD,
+  REPLY_MODE_EMOJI,
+  REPLY_MODE_IMAGE,
+  REPLY_MODE_MENTION
+} from '../../components/ReplyBox';
 import { BaseViewModel, FetchDataResult } from '../../viewmodel/BaseViewModel';
 import { getResourceString } from '../../utils/ResourceUtil';
 import { getStatusBarHeight } from '../../utils/StatusBarUtil';
@@ -41,16 +48,16 @@ import {
   isHotComment,
   sortSubPostPreviews,
   extractVideoFragments,
-  extractCopyableCommentText
+  extractCopyableCommentText,
+  formatForumDisplayName,
+  MentionCandidate,
+  buildMentionCandidates
 } from '../../utils/CommentRenderUtil';
 
 const TAG: string = 'ThreadPage';
 
 // loadPreviousPage 加载成功后滚动到首条回复的延迟（ms），等待 LazyForEach 渲染就绪
 const SCROLL_TO_FIRST_REPLY_DELAY_MS: number = 100;
-// P2 #7：bindSheet onAppear 后延迟聚焦回复输入框（ms），等待 sheet 弹出动画完成
-// 原 L1757 误用 SCROLL_TO_FIRST_REPLY_DELAY_MS（语义不符），拆分为独立常量
-const REPLY_FOCUS_DELAY_MS: number = 100;
 // 回帖成功后滚动定位的延迟（ms），等待数据源变化后列表完成布局
 const REPLY_LOCATE_SCROLL_DELAY_MS: number = 100;
 // 回复排序：正序（新回复在列表末尾/末页）
@@ -183,6 +190,14 @@ class ThreadViewModel extends BaseViewModel<PostInfo> {
         // 楼主楼层：提取 fragments + mediaList，供信息栏合并显示
         this.firstPostFragments = post.fragments;
         this.firstPostMediaList = post.mediaList;
+        // 部分 PbPage 响应的 thread.author 仅含 uid 缺昵称，从 1 楼作者信息回填以保证顶栏楼主名必显
+        if (resolveAuthorDisplayName(this.threadAuthor, '').length === 0
+          && resolveAuthorDisplayName(post.author, '').length > 0) {
+          this.threadAuthor = post.author;
+          if (this.threadAuthorUid <= 0 && post.author.uid > 0) {
+            this.threadAuthorUid = post.author.uid;
+          }
+        }
       } else {
         filteredList.push(post);
       }
@@ -919,8 +934,6 @@ export struct ThreadPage {
   private jumpPageDialogController: CustomDialogController | null = null;
   // loadPreviousPage 中 setTimeout 句柄，aboutToDisappear 时清理避免页面销毁后回调报错
   private scrollTimer: number = -1;
-  // #84 bindSheet onAppear 中 setTimeout 句柄，aboutToDisappear 时清理避免页面销毁后回调 requestFocus 报错
-  private replyFocusTimer: number = -1;
   // #84 handleThreadShare 防抖锁，避免重复点击触发多个分享面板
   private isSharing: boolean = false;
   // 组件是否已销毁标志位：aboutToDisappear 置 true，所有 async 任务完成后检查，
@@ -966,9 +979,10 @@ export struct ThreadPage {
   @Local isImmersiveMode: boolean = false; // 沉浸模式（纯净阅读，隐藏顶部栏/底部栏/头像区）
   // 状态栏高度（vp），沉浸式避让状态栏，默认 36，aboutToAppear 动态获取
   @Local statusBarHeight: number = 36;
-  // 内嵌回复框（bindSheet 半模态）：showReplySheet 控制显隐，replyTarget 持有回复目标参数
+  // 内嵌底部回复浮层：showReplySheet 控制显隐，replyTarget 持有回复目标参数，replyMentionCandidates 为快捷 @ 列表
   @Local showReplySheet: boolean = false;
   @Local replyTarget: ReplyTarget = new ReplyTarget();
+  @Local replyMentionCandidates: MentionCandidate[] = [];
   // 楼主楼层（floor==1）的正文 fragments 和图片 mediaList（信息栏合并显示用）
   // 从 viewModel.firstPostFragments/firstPostMediaList 同步，避免标题与内容分开
   @Local firstPostFragments: ContentFragment[] = [];
@@ -1266,7 +1280,9 @@ export struct ThreadPage {
         post.pid,
         normalizeFloorNumber(post.floor),
         this.threadAuthorUid,
-        post
+        post,
+        this.viewModel.forumId,
+        this.threadForumName
       ));
   }
 
@@ -1326,14 +1342,38 @@ export struct ThreadPage {
     }
   }
 
+  /** 收集当前帖子的快捷 @ 候选人（楼主置顶 + 已加载楼层作者去重） */
+  private collectMentionCandidates(): MentionCandidate[] {
+    const authors: UserInfo[] = [];
+    const posts: PostInfo[] = this.viewModel.paginationData.dataList;
+    for (let i: number = 0; i < posts.length; i++) {
+      authors.push(posts[i].author);
+    }
+    return buildMentionCandidates(this.threadAuthor, authors);
+  }
+
+  /** 关闭回复浮层并主动收起键盘/焦点 */
+  private closeReplyBox(): void {
+    try {
+      inputMethod.getController().stopInputSession();
+    } catch (err) {
+      Logger.warn(TAG, `[ThreadPage] stopInputSession failed: ${(err as Error).message}`);
+    }
+    try {
+      this.getUIContext().getFocusController().clearFocus();
+    } catch (err) {
+      Logger.warn(TAG, `[ThreadPage] clearFocus failed: ${(err as Error).message}`);
+    }
+    this.showReplySheet = false;
+  }
+
   /**
-   * 打开内嵌回复框（bindSheet 半模态）
-   * 替代原 navigateToReply 跳转 ReplyPage 方案，回复框往上抬即可，不离开当前页面
-   * 普通回帖：仅传 tid/fid/forumName
-   * 楼中楼回复：额外传 postId/replyUid/replyUserName/replyUserPortrait/floor
+   * 打开内嵌底部回复浮层（替代原 bindSheet FIT_CONTENT，彻底杜绝键盘遮挡与拖拽冲突）
+   * 普通回帖：要求 tid/fid/forumName；楼中楼回复：仅要求 tid + post.pid（不因 fid 缺失阻断回复）
    */
-  openReplyBox(post?: PostInfo): void {
-    if (this.tid <= 0 || this.viewModel.forumId <= 0 || this.threadForumName.length === 0) {
+  openReplyBox(post?: PostInfo, initialMode: string = REPLY_MODE_KEYBOARD): void {
+    const isFloorReply: boolean = post !== undefined && post.pid > 0;
+    if (this.tid <= 0 || (!isFloorReply && (this.viewModel.forumId <= 0 || this.threadForumName.length === 0))) {
       this.showToast(getResourceString($r('app.string.reply_invalid_params')));
       return;
     }
@@ -1341,16 +1381,16 @@ export struct ThreadPage {
     target.tid = this.tid;
     target.fid = this.viewModel.forumId;
     target.forumName = this.threadForumName;
-    if (post !== undefined && post.pid > 0) {
+    target.initialMode = initialMode;
+    if (isFloorReply && post !== undefined) {
       target.postId = post.pid;
       target.replyUid = post.author.uid;
       target.replyUserName = post.author.name;
       target.replyUserPortrait = post.author.portrait;
       target.floor = post.floor;
-      // #243 楼中楼回复时传入完整原帖信息供 OriginalPostPreview 预览卡片渲染
       target.originalPost = post;
     }
-    // 重新赋值整个 ReplyTarget 实例触发 @Local 刷新（非 @ObservedV2 类字段级监听）
+    this.replyMentionCandidates = this.collectMentionCandidates();
     this.replyTarget = target;
     this.showReplySheet = true;
   }
@@ -1404,7 +1444,7 @@ export struct ThreadPage {
     );
   }
 
-  /** 回复框 builder：通过 bindSheet 半模态弹出，ReplyBox 内部管理状态 */
+  /** 回复框 builder：停靠在全屏底部浮层中，紧贴键盘上方，不遮挡、无手势冲突 */
   @Builder
   ReplySheetBuilder() {
     ReplyBox({
@@ -1418,15 +1458,17 @@ export struct ThreadPage {
       replyUserPortrait: this.replyTarget.replyUserPortrait,
       floor: this.replyTarget.floor,
       originalPost: this.replyTarget.originalPost,
+      initialMode: this.replyTarget.initialMode,
+      mentionCandidates: this.replyMentionCandidates,
       onSentSuccess: () => {
-        this.showReplySheet = false;
+        this.closeReplyBox();
         // 普通回帖成功后定位到最新回复（楼中楼回复不影响楼层列表，不刷新）
         if (this.replyTarget.postId <= 0) {
           this.locateAfterReply();
         }
       },
       onClose: () => {
-        this.showReplySheet = false;
+        this.closeReplyBox();
       }
     })
   }
@@ -1856,60 +1898,94 @@ export struct ThreadPage {
   }
 
   /**
-   * 吧头像 + 吧名 Builder：用于 titleBar stackBuilder，固定显示在 titleBar 不随列表滚动
-   * 视觉布局对齐 ForumPage.forumAvatarBuilder（38x38 圆形头像 + 吧名 layoutWeight 自适应）
-   * titleBar 的 title.mainTitle 设为空字符串，吧名完全靠此 builder 显示，避免遮挡
-   * 头像 padding left 60 避让 back 按钮，right 80 避让 menu（menu 仅剩更多按钮，避让距离比 ForumPage 小）
-   * forumAvatar 为空时用吧名首字母大写 + 主题色渐变背景 fallback
+   * 顶部信息栏 Builder：吧头像 + 吧名（主行）+ 楼主名（副行），固定在 titleBar 不随滚动消失
+   * 点击吧头像/吧名直达该吧主页；点击楼主名直达楼主个人主页
    */
   @Builder
   forumAvatarBuilder() {
     Row() {
-      // 吧头像（38x38 圆形，网络图或首字母 fallback）
-      if (this.forumAvatar.length > 0 && shouldLoad(this.imageLoadTypeState.value, this.isWifiState.value)) {
-        Image(getAvatarImageUrl(this.forumAvatar, this.imageLoadTypeState.value, this.isWifiState.value))
-          .width(38)
-          .height(38)
-          .borderRadius(19)
-          .objectFit(ImageFit.Cover)
-          .backgroundColor($r('app.color.input_background'))
-          .alt($r('app.media.startIcon'))
-          .syncLoad(true)
-          .interpolation(ImageInterpolation.Low)
-          .onError(() => { /* 头像加载失败静默处理 */ })
-          .hitTestBehavior(HitTestMode.Transparent)
-      } else {
-        Column() {
-          Text(this.threadForumName.length > 0 ? this.threadForumName.charAt(0).toUpperCase() : '?')
-            .fontSize(17)
-            .fontWeight(FontWeight.Bold)
-            .fontColor(Color.White)
+      // 吧头像（36x36 圆形，点击直达贴吧）
+      Row() {
+        if (this.forumAvatar.length > 0 && shouldLoad(this.imageLoadTypeState.value, this.isWifiState.value)) {
+          Image(getAvatarImageUrl(this.forumAvatar, this.imageLoadTypeState.value, this.isWifiState.value))
+            .width(36)
+            .height(36)
+            .borderRadius(18)
+            .objectFit(ImageFit.Cover)
+            .backgroundColor($r('app.color.input_background'))
+            .alt($r('app.media.startIcon'))
+            .syncLoad(true)
+            .interpolation(ImageInterpolation.Low)
+            .onError(() => { /* 头像加载失败静默处理 */ })
+        } else {
+          Column() {
+            Text(this.threadForumName.length > 0 ? this.threadForumName.charAt(0).toUpperCase() : '?')
+              .fontSize(16)
+              .fontWeight(FontWeight.Bold)
+              .fontColor(Color.White)
+          }
+          .width(36)
+          .height(36)
+          .borderRadius(18)
+          .justifyContent(FlexAlign.Center)
+          .alignItems(HorizontalAlign.Center)
+          .linearGradient({
+            angle: 135,
+            colors: [[this.themeState.primary, 0.0], [$r('app.color.accent_blue'), 1.0]]
+          })
         }
-        .width(38)
-        .height(38)
-        .borderRadius(19)
-        .justifyContent(FlexAlign.Center)
-        .alignItems(HorizontalAlign.Center)
-        .linearGradient({
-          angle: 135,
-          colors: [[this.themeState.primary, 0.0], [$r('app.color.accent_blue'), 1.0]]
-        })
       }
+      .flexShrink(0)
+      .hitTestBehavior(HitTestMode.Block)
+      .onClick(() => {
+        if (this.threadForumName.length > 0) {
+          RouterUtil.pushForum(this.threadForumName, this.forumAvatar);
+        }
+      })
 
-      // 吧名（跟头像同一行，layoutWeight 自适应宽度 + ellipsis 截断避免被 menu 遮挡）
-      Text(this.threadForumName)
-        .fontSize(18)
-        .fontWeight(FontWeight.Medium)
-        .fontColor($r('app.color.text_primary'))
-        .maxLines(1)
-        .textOverflow({ overflow: TextOverflow.Ellipsis })
-        .margin({ left: 8 })
-        .layoutWeight(1)
-        .hitTestBehavior(HitTestMode.Transparent)
+      // 吧名（上行）+ 楼主名（下行）：深楼滚动时依然一目了然所属吧与楼主
+      Column({ space: 1 }) {
+        if (this.threadForumName.length > 0) {
+          Text(formatForumDisplayName(this.threadForumName))
+            .fontSize(15)
+            .fontWeight(600)
+            .fontColor($r('app.color.text_primary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .hitTestBehavior(HitTestMode.Block)
+            .onClick(() => {
+              RouterUtil.pushForum(this.threadForumName, this.forumAvatar);
+            })
+        }
+
+        if (resolveAuthorDisplayName(this.threadAuthor, '').length > 0) {
+          Text(getResourceString(
+            $r('app.string.thread_topbar_op_format', resolveAuthorDisplayName(this.threadAuthor, ''))
+          ))
+            .fontSize(11.5)
+            .fontColor($r('app.color.text_secondary'))
+            .maxLines(1)
+            .textOverflow({ overflow: TextOverflow.Ellipsis })
+            .hitTestBehavior(HitTestMode.Block)
+            .onClick(() => {
+              if (this.threadAuthor.uid > 0 || this.threadAuthor.portrait.length > 0) {
+                this.navigateToUserProfile(
+                  this.threadAuthor.portrait,
+                  this.threadAuthor.name,
+                  this.threadAuthor.uid
+                );
+              }
+            })
+        }
+      }
+      .alignItems(HorizontalAlign.Start)
+      .justifyContent(FlexAlign.Center)
+      .margin({ left: 8 })
+      .layoutWeight(1)
     }
     .width('100%')
     .height('100%')
-    // right 48 避让 titleBar menu 的"更多"按钮（maxCount=0 时只显示一个四个点按钮）
+    // left 60 避让返回按钮，right 48 避让更多按钮
     .padding({ left: 60, right: 48 })
     .alignItems(VerticalAlign.Center)
   }
@@ -2088,10 +2164,6 @@ export struct ThreadPage {
     if (this.scrollTimer >= 0) {
       clearTimeout(this.scrollTimer);
       this.scrollTimer = -1;
-    }
-    if (this.replyFocusTimer >= 0) {
-      clearTimeout(this.replyFocusTimer);
-      this.replyFocusTimer = -1;
     }
     // #API26 注销碰一碰分享监听，避免页面销毁后仍可触发跨端分享
     unregisterKnockShare();
@@ -2709,6 +2781,7 @@ export struct ThreadPage {
     // - List clip(false) + cachedCount(_, true) 让内容穿透到 titleBar 下方做模糊
     // - #72 沉浸模式下 hideTitleBar(true) 隐藏 titleBar，保留纯净阅读
     HdsNavDestination() {
+    Stack({ alignContent: Alignment.Bottom }) {
     if (this.threadFloatingBarState.value && !this.isImmersiveMode) {
       // 悬浮底栏模式：HdsTabs + 单 TabContent + 单 tabBar builder（单胶囊沉浸光感）
       // API 23 限制：双胶囊+沉浸光感不可兼得（需 API 24 barLayoutMode:HORIZONTAL），用户接受单胶囊方案
@@ -2806,7 +2879,7 @@ export struct ThreadPage {
         .hitTestBehavior(HitTestMode.Block)
         .margin({ left: 10 })
         .onClick(() => {
-          this.openReplyBox();
+          this.openReplyBox(undefined, REPLY_MODE_IMAGE);
         })
         Row() {
           Image($r('app.media.ic_mention'))
@@ -2823,7 +2896,7 @@ export struct ThreadPage {
         .hitTestBehavior(HitTestMode.Block)
         .margin({ left: 8 })
         .onClick(() => {
-          this.openReplyBox();
+          this.openReplyBox(undefined, REPLY_MODE_MENTION);
         })
         Row() {
           Image($r('app.media.ic_emoji'))
@@ -2840,7 +2913,7 @@ export struct ThreadPage {
         .hitTestBehavior(HitTestMode.Block)
         .margin({ left: 8 })
         .onClick(() => {
-          this.openReplyBox();
+          this.openReplyBox(undefined, REPLY_MODE_EMOJI);
         })
       }
       .width('100%')
@@ -2855,6 +2928,30 @@ export struct ThreadPage {
     .padding({ top: this.isImmersiveMode ? this.statusBarHeight : this.statusBarHeight + TITLE_BAR_HEIGHT })
     .backgroundColor($r('app.color.page_background'))
     }
+
+    // 底部全屏回复浮层：零 bindSheet 键盘遮挡/手势冲突，紧贴软键盘上方
+    if (this.showReplySheet) {
+      Stack({ alignContent: Alignment.Bottom }) {
+        Column()
+          .width('100%')
+          .height('100%')
+          .backgroundColor('rgba(0, 0, 0, 0.42)')
+          .hitTestBehavior(HitTestMode.Block)
+          .onClick(() => {
+            this.closeReplyBox();
+          })
+
+        this.ReplySheetBuilder()
+      }
+      .width('100%')
+      .height('100%')
+      .expandSafeArea([SafeAreaType.KEYBOARD])
+      .zIndex(999)
+      .transition(TransitionEffect.OPACITY.animation({ duration: 180, curve: Curve.EaseOut }))
+    }
+    }
+    .width('100%')
+    .height('100%')
     }
     .titleBar({
       // #194 不设 enableComponentSafeArea，让内容穿透到 titleBar 下方（配合 clip(false) + cachedCount）
@@ -2966,42 +3063,12 @@ export struct ThreadPage {
     // #72 沉浸模式隐藏 titleBar，保留纯净阅读（动态绑定 isImmersiveMode）
     .hideTitleBar(this.isImmersiveMode)
     .backgroundColor($r('app.color.page_background'))
-    // 内嵌回复框（bindSheet 半模态）
-    // #93 修复回复工具栏不跟键盘上移：
-    .bindSheet($$this.showReplySheet, this.ReplySheetBuilder(), {
-      // 默认紧凑自适应高度（ReplyBox 内部默认 120vp 舒适输入高度，支持拖拽顶柄或点击按钮手动调高）
-      height: SheetSize.FIT_CONTENT,
-      dragBar: false,
-      backgroundColor: $r('app.color.card_background'),
-      // #296 应用级沉浸光感开启后显式关闭本 sheet 材质：输入面需稳定对比度，
-      // 接近全屏的实时模糊 GPU/功耗开销大；API<26 设备返回 undefined 行为不变
-      systemMaterial: resolveReplySheetMaterial(),
-      showClose: false,
-      // 沉浸式全屏窗口下内置键盘避让实测不稳定，置 NONE 关闭，由 ReplyBox 监听 keyboardHeightChange 手动避让
-      keyboardAvoidMode: SheetKeyboardAvoidMode.NONE,
-      onAppear: () => {
-        // #84 sheet 出现后主动让 TextArea 获焦，触发输入法弹出
-        // 保存 setTimeout 句柄到 replyFocusTimer，aboutToDisappear 时清理避免页面销毁后回调报错
-        this.replyFocusTimer = setTimeout(() => {
-          this.replyFocusTimer = -1;
-          // 组件未完全初始化时 requestFocus 可能抛异常，包裹 try-catch 避免中断 sheet onAppear
-          try {
-            this.getUIContext().getFocusController().requestFocus('replyTextArea');
-          } catch (err) {
-            Logger.warn(TAG, `[ThreadPage] requestFocus failed: ${(err as Error).message}`);
-          }
-        }, REPLY_FOCUS_DELAY_MS);
-      },
-      onWillDismiss: ((dismissAction: DismissSheetAction) => {
-        // 关闭前主动收起键盘 + 清理焦点，避免退出后键盘仍弹着导致帖子页回复栏被抬起
-        try {
-          inputMethod.getController().stopInputSession();
-        } catch (err) {
-          Logger.warn(TAG, `[ThreadPage] stopInputSession failed: ${(err as Error).message}`);
-        }
-        this.getUIContext().getFocusController().clearFocus();
-        dismissAction.dismiss();
-      })
+    .onBackPressed(() => {
+      if (this.showReplySheet) {
+        this.closeReplyBox();
+        return true;
+      }
+      return false;
     })
   }
 }

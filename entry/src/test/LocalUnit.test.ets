@@ -52,7 +52,12 @@ import {
   shouldCollapseLongComment,
   isHotComment,
   sortSubPostPreviews,
-  extractCopyableCommentText
+  extractCopyableCommentText,
+  formatForumDisplayName,
+  insertTextAtCursor,
+  TextInsertResult,
+  buildMentionCandidates,
+  MentionCandidate
 } from '../main/ets/utils/CommentRenderUtil';
 import {
   saveReplyDraft,
@@ -1275,6 +1280,66 @@ export default function localUnitTest() {
       expect(decoded.postsList[0].pid).assertEqual(998877);
       expect(decoded.postsList[0].agreeNum).assertEqual(15);
       expect(decoded.postsList[0].isAgreed).assertTrue();
+    });
+  });
+
+  /**
+   * 帖子顶栏吧名格式化、光标处插入表情/@与快捷 @ 候选列表单测
+   */
+  describe('ReplyComposerAndHeaderHelpers', () => {
+    it('formatForumDisplayName_appendsSuffixOnceAndSanitizes', 0, () => {
+      expect(formatForumDisplayName('图拉丁')).assertEqual('图拉丁吧');
+      expect(formatForumDisplayName('抗压背锅吧')).assertEqual('抗压背锅吧');
+      expect(formatForumDisplayName('   ')).assertEqual('');
+    });
+
+    it('insertTextAtCursor_insertsMiddleReplacesSelectionAndClampsMax', 0, () => {
+      const mid: TextInsertResult = insertTextAtCursor('你好世界', '#(滑稽)', 2, 2, 100);
+      expect(mid.content).assertEqual('你好#(滑稽)世界');
+      expect(mid.caret).assertEqual(7);
+
+      const rep: TextInsertResult = insertTextAtCursor('hello world', '@Alice ', 6, 11, 100);
+      expect(rep.content).assertEqual('hello @Alice ');
+      expect(rep.caret).assertEqual(13);
+
+      const rev: TextInsertResult = insertTextAtCursor('abcd', 'X', 3, 1, 100);
+      expect(rev.content).assertEqual('aXd');
+      expect(rev.caret).assertEqual(2);
+
+      const capped: TextInsertResult = insertTextAtCursor('1234', '5678', 4, 4, 6);
+      expect(capped.content).assertEqual('123456');
+      expect(capped.caret).assertEqual(6);
+    });
+
+    it('buildMentionCandidates_prioritizesOpDeduplicatesAndCaps', 0, () => {
+      const op: UserInfo = new UserInfo();
+      op.uid = 1;
+      op.nickname = '楼主大大';
+
+      const u1: UserInfo = new UserInfo();
+      u1.uid = 2;
+      u1.nickname = '二楼路人';
+
+      const dupOp: UserInfo = new UserInfo();
+      dupOp.uid = 1;
+      dupOp.nickname = '楼主大大';
+
+      const anon: UserInfo = new UserInfo();
+      anon.uid = 3;
+      anon.nickname = '';
+      anon.name = '';
+
+      const u2: UserInfo = new UserInfo();
+      u2.uid = 4;
+      u2.name = '四楼用户';
+
+      const list: MentionCandidate[] = buildMentionCandidates(op, [u1, dupOp, anon, u2], 12);
+      expect(list.length).assertEqual(3);
+      expect(list[0].displayName).assertEqual('楼主大大');
+      expect(list[0].isOp).assertTrue();
+      expect(list[1].displayName).assertEqual('二楼路人');
+      expect(list[1].isOp).assertFalse();
+      expect(list[2].displayName).assertEqual('四楼用户');
     });
   });
 }
